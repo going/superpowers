@@ -1,6 +1,6 @@
 ---
 name: requesting-deep-review
-description: Use ONLY when the human explicitly requests a deep, thorough, senior-level, or six-lens code review — trigger phrases include "deep review", "review deeply", "thorough review", "senior review", "/deep-review". Dispatches a `general-purpose` subagent that evaluates changes across correctness, readability, architecture, security, performance, and production readiness. For ordinary after-task review, use requesting-code-review instead.
+description: Use ONLY when the human explicitly requests a deep, thorough, senior-level, or six-lens code review — trigger phrases include "deep review", "review deeply", "thorough review", "senior review", "/deep-review". For ordinary after-task review, use requesting-code-review instead.
 ---
 
 # Requesting Deep Review
@@ -26,8 +26,17 @@ Dispatch a `general-purpose` subagent for a six-lens review: correctness, readab
 
 **1. Freeze the scope and prepare a review brief:**
 
-Resolve the requested base and head to commit SHAs. For a PR, use its actual target
-branch; do not silently fall back to `HEAD~1` or assume `origin/main`. Record the
+Resolve the requested base and head to commit SHAs. For a PR, `<target>` is its actual
+target branch; do not silently fall back to `HEAD~1` or assume `origin/main`.
+
+```bash
+BASE_SHA=$(git merge-base <target> HEAD)
+HEAD_SHA=$(git rev-parse HEAD)
+git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA" && echo base-ok
+```
+
+Copy these values from the command output. The target's tip is the wrong base once the
+target has moved: the diff then shows the target's newer work as deletions. Record the
 repository path, changed files, and whether staged, unstaged, or untracked files are
 in scope. A commit-range diff does not include working-tree changes.
 
@@ -51,8 +60,9 @@ Use the available agent tool with `subagent_type: "general-purpose"` and pass th
 
 **3. Check the returned evidence and coverage:**
 
-A blocking finding needs a concrete trigger, code evidence, impact, and a reproduction
-or complete static trace. Severity describes impact; evidence describes confidence.
+A blocking finding needs a trigger reachable in the reviewed revision, code evidence,
+impact, and a reproduction or complete static trace. Severity describes impact; evidence
+describes confidence.
 A plausible concern belongs in open questions until supported. Check cited evidence
 against the reviewed version before acting on it.
 
@@ -62,22 +72,19 @@ A confirmed blocker still warrants `REQUEST CHANGES` even when coverage is incom
 the report must disclose that gap. Resume blocked work when new evidence is available,
 and revalidate findings if the target changes.
 
-**4. Act on feedback, severity-prefix-aware:**
-- `Critical:` — fix immediately
-- *(no prefix)* — fix before merge
-- `Optional:` / `Consider:` — judgment call
-- `Nit:` — skip if you want
-- `FYI:` — note for context; no action
+**4. Act on feedback:**
+
+Start from the report's Blockers list and run each recheck after its fix. Handle everything else by the Severity Prefixes table below.
 
 ## Severity Prefixes
 
-| Prefix | Meaning |
-|---|---|
-| **Critical:** | Blocks merge — confirmed severe impact (e.g., security breach, data loss, broken core functionality) |
-| *(no prefix)* | Required — must address before merge |
-| **Nit:** | Minor / style — author may ignore |
-| **Optional:** / **Consider:** | Suggestion — not required |
-| **FYI:** | Informational — no action |
+| Prefix | Meaning | Action |
+|---|---|---|
+| **Critical:** | Blocks merge — confirmed severe impact (e.g., security breach, data loss, broken core functionality) | Fix immediately |
+| *(no prefix)* | Required | Fix before merge |
+| **Optional:** / **Consider:** | Suggestion — not required | Judgment call |
+| **Nit:** | Minor / style | Skip if you want |
+| **FYI:** | Informational | Note for context; no action |
 
 This is richer than `requesting-code-review`'s Critical / Important / Minor — the distinction is load-bearing so authors don't treat all comments as required.
 
@@ -117,12 +124,14 @@ Human: Deep-review the invoice lookup change against the tenant-isolation requir
 
 [Subagent returns]
   Verdict: REQUEST CHANGES; coverage: complete for the supplied scope
+  Blockers:
+    B1 — src/invoice.ts:41 — any signed-in user can read another tenant's invoice —
+      recheck: same-tenant request succeeds; cross-tenant request returns 403
   Security: Critical — src/invoice.ts:41 returns another tenant's invoice to any
     signed-in user who supplies its ID. Static trace: auth middleware → unscoped
     findById → res.json, with no tenant comparison. Restore the tenant check.
   Spec: R1 implemented but wrong; green tests now assert the opposite of R1.
   Verification: static trace confirmed; regression test not run in this environment.
-  Next check: same-tenant request succeeds; cross-tenant request returns 403.
 
 [Fix authorization and restore the original regression assertion; re-review the new version]
 ```
