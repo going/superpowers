@@ -24,25 +24,45 @@ Dispatch a `general-purpose` subagent for a six-lens review: correctness, readab
 
 ## How to Request
 
-**1. Get git SHAs:**
+**1. Freeze the scope and prepare a review brief:**
 
-```bash
-BASE_SHA=$(git merge-base HEAD origin/main 2>/dev/null || git rev-parse HEAD~1)
-HEAD_SHA=$(git rev-parse HEAD)
-```
+Resolve the requested base and head to commit SHAs. For a PR, use its actual target
+branch; do not silently fall back to `HEAD~1` or assume `origin/main`. Record the
+repository path, changed files, and whether staged, unstaged, or untracked files are
+in scope. A commit-range diff does not include working-tree changes.
+
+Give the reviewer the original requirements and their source, relevant callers and
+consumers, invariants, runtime constraints, and available validation commands/results.
+Separate human-approved decisions from implementation assumptions. Identify the
+highest-impact boundaries and any unavailable evidence; this is context, not a
+predetermined verdict.
 
 **2. Dispatch the subagent:**
 
-Use the Task tool with `subagent_type: "general-purpose"` and pass the filled template at `skills/requesting-deep-review/senior-reviewer.md` as the prompt.
+Use the available agent tool with `subagent_type: "general-purpose"` and pass the filled template at [senior-reviewer.md](senior-reviewer.md) as the prompt. One reviewer owns all six lenses; additional agents are not required per lens.
 
 **Placeholders to fill:**
 - `{WHAT_WAS_IMPLEMENTED}` — what you just built
-- `{PLAN_OR_REQUIREMENTS}` — what it should do (link to spec/plan if available)
+- `{PLAN_OR_REQUIREMENTS}` — original requirements and source; say if unavailable
 - `{BASE_SHA}` — starting commit
-- `{HEAD_SHA}` — ending commit
+- `{HEAD_SHA}` — ending commit (working-tree anchor if reviewing uncommitted changes)
 - `{DESCRIPTION}` — brief summary
+- `{REVIEW_CONTEXT}` — repository path, exact scope, contracts, assumptions, validation evidence and constraints from step 1; include working-tree inspection commands when applicable
 
-**3. Act on feedback, severity-prefix-aware:**
+**3. Check the returned evidence and coverage:**
+
+A blocking finding needs a concrete trigger, code evidence, impact, and a reproduction
+or complete static trace. Severity describes impact; evidence describes confidence.
+A plausible concern belongs in open questions until supported. Check cited evidence
+against the reviewed version before acting on it.
+
+The verdict is `APPROVE`, `REQUEST CHANGES`, or `INCOMPLETE`. `INCOMPLETE` means a
+material evidence or coverage gap prevents a decision, not that a defect was found.
+A confirmed blocker still warrants `REQUEST CHANGES` even when coverage is incomplete;
+the report must disclose that gap. Resume blocked work when new evidence is available,
+and revalidate findings if the target changes.
+
+**4. Act on feedback, severity-prefix-aware:**
 - `Critical:` — fix immediately
 - *(no prefix)* — fix before merge
 - `Optional:` / `Consider:` — judgment call
@@ -53,7 +73,7 @@ Use the Task tool with `subagent_type: "general-purpose"` and pass the filled te
 
 | Prefix | Meaning |
 |---|---|
-| **Critical:** | Blocks merge — must fix (security, data loss, broken functionality, oversized PR) |
+| **Critical:** | Blocks merge — confirmed severe impact (e.g., security breach, data loss, broken core functionality) |
 | *(no prefix)* | Required — must address before merge |
 | **Nit:** | Minor / style — author may ignore |
 | **Optional:** / **Consider:** | Suggestion — not required |
@@ -61,7 +81,7 @@ Use the Task tool with `subagent_type: "general-purpose"` and pass the filled te
 
 This is richer than `requesting-code-review`'s Critical / Important / Minor — the distinction is load-bearing so authors don't treat all comments as required.
 
-**The reviewer's approval bar:** APPROVE when the change definitely improves overall code health, even if it isn't perfect. A REQUEST CHANGES verdict means real problems, not stylistic disagreement — so treat one as worth acting on rather than arguing past.
+**The reviewer's approval bar:** APPROVE when the reviewed scope improves overall code health, has no supported blockers, and has adequate coverage for its risks. A REQUEST CHANGES verdict means supported problems, not stylistic disagreement. Missing critical evidence yields INCOMPLETE, never an invented blocker or a claim that nothing is wrong. Line counts and named smells are inspection signals; only demonstrated impact or an explicit repo requirement makes them blocking.
 
 ## Contrast with `requesting-code-review`
 
@@ -70,9 +90,10 @@ This is richer than `requesting-code-review`'s Critical / Important / Minor — 
 | Trigger | After any task | Explicit opt-in only |
 | Subagent | `general-purpose` + `code-reviewer.md` template | `general-purpose` + `senior-reviewer.md` template |
 | Framework | 5 implicit categories | 6 named lenses + Fowler design-smell baseline |
-| Spec conformance | Folded into review | Dedicated requirement-by-requirement pass |
+| Spec conformance | Folded into review | Original requirements, assumptions, and weakened-test checks |
+| Evidence and coverage | Informal | Reproduction/static trace, open questions, explicit INCOMPLETE |
 | Severity labels | Critical / Important / Minor | Critical / (no prefix) / Nit / Optional / FYI |
-| Change sizing | Not flagged | Explicit finding (diff size + resulting file size) |
+| Change sizing | Not flagged | Diff/file size inspection signals, judged against actual risk |
 | Structural findings | Not flagged | Named smell plus a proposed remedy |
 | Dependency review | Not flagged | Adds and upgrades — changelog, per-package split, lockfile diff |
 | Change description | Not flagged | Explicit finding |
@@ -81,30 +102,29 @@ This is richer than `requesting-code-review`'s Critical / Important / Minor — 
 
 ## Example
 
-```
-[About to merge a significant auth refactor touching 8 files]
+Illustrative review of an invoice endpoint:
 
-You: Let me request a deep review before merging.
+```text
+Human: Deep-review the invoice lookup change against the tenant-isolation requirement.
 
-BASE_SHA=$(git merge-base HEAD origin/main)
-HEAD_SHA=$(git rev-parse HEAD)
+[Dispatch general-purpose subagent with the filled template]
+  WHAT_WAS_IMPLEMENTED: Invoice lookup refactor
+  PLAN_OR_REQUIREMENTS: Original requirement: reject a different tenant's invoice with 403
+  BASE_SHA / HEAD_SHA: Resolved commits for the requested range
+  DESCRIPTION: Replace tenant-scoped lookup with lookup by invoice ID
+  REVIEW_CONTEXT: Auth middleware sets req.user but does not check invoice ownership;
+    findById has no tenant filter; current tests changed cross-tenant expectations to 200.
 
-[Dispatch general-purpose subagent via Task tool with senior-reviewer.md template filled]
-  WHAT_WAS_IMPLEMENTED: Auth flow refactor — token rotation + session binding
-  PLAN_OR_REQUIREMENTS: docs/superpowers/plans/2026-04-19-auth-refactor.md
-  BASE_SHA: e2f18a1
-  HEAD_SHA: 8bc034d
-  DESCRIPTION: Rotate tokens on privilege elevation; bind sessions to device fingerprint
+[Subagent returns]
+  Verdict: REQUEST CHANGES; coverage: complete for the supplied scope
+  Security: Critical — src/invoice.ts:41 returns another tenant's invoice to any
+    signed-in user who supplies its ID. Static trace: auth middleware → unscoped
+    findById → res.json, with no tenant comparison. Restore the tenant check.
+  Spec: R1 implemented but wrong; green tests now assert the opposite of R1.
+  Verification: static trace confirmed; regression test not run in this environment.
+  Next check: same-tenant request succeeds; cross-tenant request returns 403.
 
-[Subagent returns]:
-  Verdict: REQUEST CHANGES
-  Security: Critical — device fingerprint uses MD5 (auth.ts:142). Switch to SHA-256.
-  Performance: Consider — fingerprint computed per request; cache by session.
-  Change sizing: Critical — 1400 lines across 8 files; split into rotation + binding PRs.
-  Dead code identified: legacyTokenRefresh() — safe to remove?
-  What's done well: comprehensive edge-case tests for expired tokens.
-
-You: [Split the PR, fix MD5 → SHA-256, confirm cache suggestion, remove legacy function]
+[Fix authorization and restore the original regression assertion; re-review the new version]
 ```
 
 ## Red Flags
@@ -121,9 +141,16 @@ You: [Split the PR, fix MD5 → SHA-256, confirm cache suggestion, remove legacy
 
 ## How This Skill Is Wired
 
-Two files work together — keep them in sync when the six-lens framework, the design-smell baseline, the Spec Conformance pass, severity prefixes, or output format changes:
+Two files work together — keep them in sync when the review brief, evidence/coverage contract, six-lens framework, design-smell baseline, Spec Conformance pass, severity prefixes, or output format changes:
 
 - `skills/requesting-deep-review/SKILL.md` (this file) — when and how to dispatch.
 - `skills/requesting-deep-review/senior-reviewer.md` — the dispatch template with `{PLACEHOLDERS}`; the orchestrating agent fills it in and passes it as the subagent's prompt.
 
-The contrast table above and the severity prefix table appear in both files because they serve different roles — this file briefs the caller; the template briefs the reviewer. Edits to review criteria must land in both.
+This file briefs the caller; the template briefs the reviewer. Keep the caller's summary and severity table aligned with the detailed review criteria.
+
+## Method Sources
+
+- [lean4-skills: evidence discipline](https://github.com/cameronfreer/lean4-skills/blob/83582df9d9172456993929f32ac4dd9d99c6211c/plugins/lean4/skills/lean4/references/disprove-engine.md) and [blocked-work handoff](https://github.com/cameronfreer/lean4-skills/blob/83582df9d9172456993929f32ac4dd9d99c6211c/plugins/lean4/skills/lean4/references/handoff-contract.md): distinguish validated claims from candidates, preserve the target, and resume on new evidence.
+- [claude-lean-skill: review brief and boundary checks](https://github.com/civillizard/claude-lean-skill/blob/a29eb98f9ed65438e5223efe81c98314e88ddf1c/skills/lean/SKILL.md): supply contracts and source access, examine the spec itself, and bound unproductive review loops.
+
+These are adapted review methods, not runtime dependencies. Ordinary tests and static traces do not provide Lean's formal proof guarantees; passing tests does not exempt code from review.
